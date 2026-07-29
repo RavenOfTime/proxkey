@@ -1,0 +1,29 @@
+# Build output
+/proxkey
+/dist/
+/build/
+*.test
+*.out
+
+# Go
+vendor/
+
+# Configuration and secrets.
+# proxkey stores its config in ~/.config/proxkey/config.json and its token
+# secrets in the macOS Keychain, so neither should ever appear in the repo.
+# These patterns exist to catch a stray copy made while debugging.
+config.json
+*.local.json
+*.pem
+*.key
+known_hosts
+id_*
+!extension/icons/*
+
+# macOS
+.DS_Store
+
+# Editors
+.idea/
+.vscode/
+*.swp

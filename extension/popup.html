@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>proxkey</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="" width="18" height="18">
+      <span>proxkey</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="newvm" class="icon-btn" title="Create a new VM">＋</button>
+      <button id="newk8s" class="icon-btn" title="Create a Kubernetes cluster">☸</button>
+      <button id="refresh" class="icon-btn" title="Refresh endpoints &amp; boxes">↻</button>
+    </div>
+  </header>
+
+  <div id="error" class="banner banner-error" hidden>
+    <span id="error-text"></span>
+    <button id="error-dismiss" class="banner-x" title="Dismiss">×</button>
+  </div>
+
+  <div id="enable-wizard" class="banner banner-info" hidden>
+    <span>This looks like a Proxmox UI. Enable the "⚡ Keyify after create" wizard toggle here?</span>
+    <button id="enable-btn" class="btn btn-small">Enable on this site</button>
+  </div>
+
+  <div class="row endpoint-row">
+    <label for="endpoint">Endpoint</label>
+    <select id="endpoint"></select>
+  </div>
+
+  <section id="create-panel" class="create-panel" hidden>
+    <div id="create-form" class="create-form">
+      <div class="field">
+        <label for="vm-node">Node</label>
+        <select id="vm-node"><option value="">Loading…</option></select>
+      </div>
+      <div class="field">
+        <label for="vm-name">Name</label>
+        <input id="vm-name" type="text" placeholder="my-vm" maxlength="63"
+               autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <div class="field">
+        <label for="vm-os">Ubuntu</label>
+        <select id="vm-os">
+          <option value="26.04">26.04 LTS</option>
+          <option value="24.04">24.04 LTS</option>
+          <option value="22.04">22.04 LTS</option>
+        </select>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="vm-cores">Cores</label>
+          <input id="vm-cores" type="number" min="1" max="64" step="1" value="2">
+        </div>
+        <div class="field">
+          <label for="vm-mem">Memory MB</label>
+          <input id="vm-mem" type="number" min="256" max="262144" step="256" value="2048">
+        </div>
+        <div class="field">
+          <label for="vm-disk">Disk GB</label>
+          <input id="vm-disk" type="number" min="1" max="8192" step="1" value="10">
+        </div>
+      </div>
+      <p class="create-hint">Boots with your Secretive key already injected — no separate keyify needed.</p>
+      <div class="create-actions">
+        <button id="vm-create" class="btn">Create VM</button>
+        <button id="vm-close" class="btn btn-ghost btn-small">Close</button>
+      </div>
+    </div>
+
+    <div id="create-progress" class="create-progress" hidden>
+      <div class="progress-head">
+        <span id="progress-spinner" class="spinner"></span>
+        <span id="progress-title">Creating VM…</span>
+      </div>
+      <div id="progress-msg" class="progress-msg"></div>
+      <div id="progress-result" class="progress-result" hidden></div>
+      <button id="progress-dismiss" class="btn btn-small btn-ghost" hidden>Dismiss</button>
+    </div>
+  </section>
+
+  <section id="k8s-panel" class="create-panel" hidden>
+    <div id="k8s-form" class="create-form">
+      <div class="panel-title">Create Kubernetes cluster</div>
+      <div class="field">
+        <label for="k8s-node">Node</label>
+        <select id="k8s-node"><option value="">Loading…</option></select>
+      </div>
+      <div class="field">
+        <label for="k8s-name">Cluster name</label>
+        <input id="k8s-name" type="text" placeholder="my-cluster" maxlength="63"
+               autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="k8s-nodes">Nodes</label>
+          <input id="k8s-nodes" type="number" min="1" max="16" step="1" value="3">
+        </div>
+        <div class="field">
+          <label for="k8s-os">Ubuntu</label>
+          <select id="k8s-os">
+            <option value="26.04">26.04 LTS</option>
+            <option value="24.04">24.04 LTS</option>
+            <option value="22.04">22.04 LTS</option>
+          </select>
+        </div>
+      </div>
+      <div class="field-grid">
+        <div class="field">
+          <label for="k8s-cores">Cores</label>
+          <input id="k8s-cores" type="number" min="1" max="64" step="1" value="2">
+        </div>
+        <div class="field">
+          <label for="k8s-mem">Memory MB</label>
+          <input id="k8s-mem" type="number" min="1024" max="262144" step="256" value="4096">
+        </div>
+        <div class="field">
+          <label for="k8s-disk">Disk GB</label>
+          <input id="k8s-disk" type="number" min="1" max="8192" step="1" value="10">
+        </div>
+      </div>
+      <div class="field">
+        <label for="k8s-addons">Addons</label>
+        <input id="k8s-addons" type="text" value="dns,hostpath-storage"
+               autocomplete="off" autocapitalize="off" spellcheck="false">
+      </div>
+      <p class="create-hint">Builds N Ubuntu VMs named <code>&lt;name&gt;-1..N</code>, installs
+        microk8s, joins them, enables addons, and merges the kubeconfig locally.
+        Roughly 8–10 min for 3 nodes. The kubeconfig merge needs
+        <code>kubectl</code> on the <strong>PATH of the host binary's process</strong>;
+        if it is missing the cluster still comes up and you finish with
+        <code>proxkey k8s config</code>.</p>
+      <div class="create-actions">
+        <button id="k8s-create" class="btn">Create cluster</button>
+        <button id="k8s-close" class="btn btn-ghost btn-small">Close</button>
+      </div>
+
+      <div class="clusters-head">
+        <span>Clusters</span>
+        <button id="k8s-refresh-clusters" class="btn btn-small btn-ghost" title="Refresh cluster list">↻</button>
+      </div>
+      <div id="k8s-clusters" class="k8s-clusters"></div>
+    </div>
+
+    <div id="k8s-progress" class="create-progress" hidden>
+      <div class="progress-head">
+        <span id="k8s-spinner" class="spinner"></span>
+        <span id="k8s-progress-title">Creating cluster…</span>
+      </div>
+      <div id="k8s-progress-msg" class="progress-msg"></div>
+      <div id="k8s-progress-result" class="progress-result" hidden></div>
+      <button id="k8s-progress-dismiss" class="btn btn-small btn-ghost" hidden>Dismiss</button>
+    </div>
+  </section>
+
+  <div id="boxes-wrap">
+    <table id="boxes" class="boxes" hidden>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>ID</th>
+          <th>Type</th>
+          <th>Status</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="boxes-body"></tbody>
+    </table>
+    <div id="empty" class="empty" hidden>No boxes.</div>
+    <div id="loading" class="empty" hidden>Loading…</div>
+  </div>
+
+  <footer class="statusbar">
+    <span id="status">—</span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>
