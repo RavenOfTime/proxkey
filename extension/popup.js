@@ -27,6 +27,8 @@ const els = {
   vmCores: $('vm-cores'),
   vmMem: $('vm-mem'),
   vmDisk: $('vm-disk'),
+  vmNet: $('vm-net'),
+  vmNetHint: $('vm-net-hint'),
   vmCreate: $('vm-create'),
   vmClose: $('vm-close'),
   createProgress: $('create-progress'),
@@ -47,6 +49,8 @@ const els = {
   k8sMem: $('k8s-mem'),
   k8sDisk: $('k8s-disk'),
   k8sAddons: $('k8s-addons'),
+  k8sNet: $('k8s-net'),
+  k8sNetHint: $('k8s-net-hint'),
   k8sCreate: $('k8s-create'),
   k8sClose: $('k8s-close'),
   k8sRefreshClusters: $('k8s-refresh-clusters'),
@@ -187,6 +191,10 @@ async function loadBoxes() {
   }
   showList('loading');
   try {
+    // Cheap and purely local on the host side (config + the Nebula CA
+    // directory), and cached after the first call — so a guest's stable overlay
+    // address can be labelled without asking the guest anything.
+    await loadNetInfo();
     const data = await host('list', { endpoint });
     const boxes = (data && data.boxes) || [];
     renderBoxes(boxes, endpoint);
@@ -320,6 +328,10 @@ function buildDetailRow(box, endpoint, state, main) {
   td.appendChild(panel);
 
   const label = box.name || box.vmid;
+  // The overlay address, when the Nebula CA directory holds a certificate for
+  // this guest's name. It is the address that does NOT change, so it is worth
+  // showing beside the actions rather than making the operator go and look.
+  const overlayIP = (netInfo.overlayIPs || {})[box.name];
   const running = (box.status || '').toLowerCase() === 'running';
   const stopped = (box.status || '').toLowerCase() === 'stopped';
 
@@ -353,6 +365,14 @@ function buildDetailRow(box, endpoint, state, main) {
   panel.appendChild(restartBtn);
   panel.appendChild(shutdownBtn);
   panel.appendChild(deleteBtn);
+
+  if (overlayIP) {
+    const badge = document.createElement('span');
+    badge.className = 'overlay-ip';
+    badge.textContent = `overlay ${overlayIP}`;
+    badge.title = 'Stable Nebula overlay address (from the CA directory)';
+    panel.appendChild(badge);
+  }
 
   const buttons = [keyBtn, revokeBtn, startBtn, restartBtn, shutdownBtn, deleteBtn];
   function setBusy(busy) {
@@ -605,6 +625,8 @@ async function openCreatePanel() {
   const restored = await restoreSpawnState();
   if (!restored) {
     showCreateForm();
+    await loadNetInfo();
+    fillNetSelect(els.vmNet, els.vmNetHint);
     await loadNodes();
   }
 }
@@ -692,7 +714,9 @@ function renderProgressResult(result) {
     });
     els.progressResult.appendChild(line);
     const at = document.createElement('span');
-    at.textContent = `IP ${result.host} · user ${result.user}`;
+    at.textContent = result.overlay_ip
+      ? `overlay ${result.overlay_ip} · IP ${result.host} · user ${result.user}`
+      : `IP ${result.host} · user ${result.user}`;
     els.progressResult.appendChild(at);
   } else {
     const span = document.createElement('span');
@@ -761,6 +785,11 @@ async function submitCreate() {
     showError(new Error('Pick a node.'));
     return;
   }
+  const net = selectedNetMode(els.vmNet);
+  if (!net) {
+    setStatus(`Addressing mode "${els.vmNet.value}" is not configured — run proxkey net ${els.vmNet.value} setup.`);
+    return;
+  }
   const params = {
     endpoint,
     name,
@@ -769,6 +798,7 @@ async function submitCreate() {
     cores: intField(els.vmCores, 2),
     mem: intField(els.vmMem, 2048),
     disk: intField(els.vmDisk, 10),
+    net,
   };
   showCreateProgress();
   renderProgressRunning('Starting…');
@@ -798,6 +828,94 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 });
 
+// --- addressing (network mode) ----------------------------------------------
+
+// netInfo is the host's answer to "which addressing modes are usable, and what
+// overlay address does each guest already hold". It is entirely local on the
+// host side — config plus the Nebula CA directory — so it is cheap enough to
+// fetch when a panel opens and to keep for the popup's lifetime.
+let netInfo = { modes: [], overlayIPs: {} };
+let netInfoLoaded = false;
+
+async function loadNetInfo(force) {
+  if (netInfoLoaded && !force) return netInfo;
+  try {
+    const data = await host('netInfo', {});
+    netInfo = {
+      modes: data.modes || [],
+      overlayIPs: data.overlayIPs || {},
+    };
+    netInfoLoaded = true;
+  } catch (e) {
+    // Addressing is an enhancement: a host that cannot answer must leave the
+    // rest of the popup working, with the selector simply offering DHCP.
+    netInfo = { modes: [], overlayIPs: {} };
+  }
+  return netInfo;
+}
+
+// fillNetSelect paints a mode selector. An unconfigured mode is still shown but
+// disabled, so the operator learns the mode exists and what to run to enable it
+// rather than wondering why it is missing.
+function fillNetSelect(select, hintEl) {
+  const modes = netInfo.modes.length
+    ? netInfo.modes
+    : [{ mode: 'dhcp', label: 'DHCP lease (default)', configured: true }];
+  const previous = select.value;
+  select.textContent = '';
+  for (const m of modes) {
+    const opt = document.createElement('option');
+    opt.value = m.mode;
+    opt.textContent = m.configured ? m.label : `${m.label} — not configured`;
+    opt.disabled = !m.configured;
+    select.appendChild(opt);
+  }
+  // Keep the operator's choice across a repaint when it is still selectable.
+  const stillValid = modes.some((m) => m.mode === previous && m.configured);
+  select.value = stillValid ? previous : 'dhcp';
+  paintNetHint(select, hintEl);
+}
+
+// paintNetHint explains the current selection: the setup command for a mode that
+// is not configured, or a one-line reminder of what the mode does.
+function paintNetHint(select, hintEl) {
+  if (!hintEl) return;
+  const m = netInfo.modes.find((x) => x.mode === select.value);
+  hintEl.textContent = '';
+  hintEl.classList.remove('unavailable');
+  if (!m || select.value === 'dhcp') {
+    hintEl.hidden = true;
+    return;
+  }
+  hintEl.hidden = false;
+  if (!m.configured) {
+    hintEl.classList.add('unavailable');
+    hintEl.appendChild(document.createTextNode('Not configured — run '));
+    const code = document.createElement('code');
+    code.textContent = `proxkey net ${m.mode} setup`;
+    hintEl.appendChild(code);
+    return;
+  }
+  hintEl.textContent = NET_MODE_NOTES[m.mode] || '';
+  if (!hintEl.textContent) hintEl.hidden = true;
+}
+
+const NET_MODE_NOTES = {
+  static: 'Fixed LAN address assigned before boot — also skips the IP-discovery wait.',
+  nebula: 'Adds a second, permanent address on your Nebula overlay.',
+  tailscale: 'Adds a second, permanent address on your tailnet.',
+};
+
+// selectedNetMode returns the chosen mode, or null when it is not usable. A
+// disabled <option> cannot normally be selected, so this is a backstop against a
+// stale selection after a refresh.
+function selectedNetMode(select) {
+  const value = select.value || 'dhcp';
+  if (value === 'dhcp') return 'dhcp';
+  const m = netInfo.modes.find((x) => x.mode === value);
+  return m && m.configured ? value : null;
+}
+
 // --- create K8s cluster -----------------------------------------------------
 
 let k8sNodesLoadedFor = null; // endpoint the k8s node dropdown was last filled for
@@ -823,6 +941,8 @@ async function openK8sPanel() {
   const restored = await restoreK8sState();
   if (!restored) {
     showK8sForm();
+    await loadNetInfo();
+    fillNetSelect(els.k8sNet, els.k8sNetHint);
     await loadK8sNodes();
     await loadClusters();
   }
@@ -897,16 +1017,74 @@ function copyLine(text, cls) {
   return line;
 }
 
+// Nodes are provisioned in parallel, so per-node progress arrives interleaved
+// and prefixed by the host as "[lab-2] installing microk8s…". Replacing a single
+// line with each message would flicker between nodes and lose all but the last;
+// instead each node keeps its own line, and unprefixed build-wide messages go to
+// the headline.
+const NODE_PREFIX_RE = /^\[([^\]]+)\]\s*(.*)$/;
+let k8sNodeLines = new Map(); // node name -> latest message
+
+function resetK8sNodeLines() {
+  k8sNodeLines = new Map();
+}
+
 function renderK8sRunning(message) {
   els.k8sSpinner.hidden = false;
   els.k8sProgressTitle.textContent = 'Creating cluster…';
-  els.k8sProgressMsg.textContent = message || 'Working…';
+
+  const m = NODE_PREFIX_RE.exec(message || '');
+  if (m) {
+    k8sNodeLines.set(m[1], m[2]);
+  } else if (message) {
+    els.k8sProgressMsg.textContent = message;
+  } else if (!els.k8sProgressMsg.textContent) {
+    els.k8sProgressMsg.textContent = 'Working…';
+  }
+
+  paintK8sNodeLines();
   els.k8sProgressResult.hidden = true;
-  els.k8sProgressResult.textContent = '';
   els.k8sProgressDismiss.hidden = true;
 }
 
+// paintK8sNodeLines rebuilds the per-node block under the headline. Names are
+// sorted so a node never jumps position as its message changes.
+function paintK8sNodeLines() {
+  let block = els.k8sProgressResult.parentElement.querySelector('.progress-nodes');
+  if (!k8sNodeLines.size) {
+    if (block) block.remove();
+    return;
+  }
+  if (!block) {
+    block = document.createElement('div');
+    block.className = 'progress-nodes';
+    els.k8sProgressMsg.insertAdjacentElement('afterend', block);
+  }
+  block.textContent = '';
+  for (const name of [...k8sNodeLines.keys()].sort()) {
+    const row = document.createElement('div');
+    row.className = 'progress-node';
+    const who = document.createElement('span');
+    who.className = 'pn-name';
+    who.textContent = name;
+    const what = document.createElement('span');
+    what.className = 'pn-msg';
+    what.textContent = k8sNodeLines.get(name);
+    row.appendChild(who);
+    row.appendChild(what);
+    block.appendChild(row);
+  }
+}
+
+// clearK8sNodeLines removes the per-node block once the build ends, so a result
+// or an error is not shown under stale in-progress chatter.
+function clearK8sNodeLines() {
+  resetK8sNodeLines();
+  paintK8sNodeLines();
+}
+
 function renderK8sError(message) {
+  clearK8sNodeLines();
   els.k8sSpinner.hidden = true;
   els.k8sProgressTitle.textContent = 'Cluster operation failed';
   els.k8sProgressMsg.textContent = '';
@@ -917,6 +1095,7 @@ function renderK8sError(message) {
 }
 
 function renderK8sResult(result) {
+  clearK8sNodeLines();
   els.k8sSpinner.hidden = true;
   els.k8sProgressTitle.textContent = 'Cluster created';
   const nodes = result.nodes || [];
@@ -929,8 +1108,18 @@ function renderK8sResult(result) {
     const line = document.createElement('span');
     line.className = 'node-line';
     const host = n.host ? n.host : 'ip pending';
-    line.textContent = `${n.name}  ${host}  ${n.role || ''}`.trim();
+    // Both addresses are true and they mean different things: the lease is how
+    // proxkey reaches the guest today, the overlay address is what the cluster
+    // is built on and will not change.
+    const addr = n.overlay_ip ? `${n.overlay_ip} (overlay) · ${host}` : host;
+    line.textContent = `${n.name}  ${addr}  ${n.role || ''}`.trim();
     els.k8sProgressResult.appendChild(line);
+  }
+  if (result.network) {
+    const net = document.createElement('span');
+    net.className = 'node-line';
+    net.textContent = `addressing: ${result.network}`;
+    els.k8sProgressResult.appendChild(net);
   }
 
   if (result.context) {
@@ -957,6 +1146,7 @@ function renderK8sResult(result) {
 }
 
 function renderK8sDestroyResult(result) {
+  clearK8sNodeLines();
   els.k8sSpinner.hidden = true;
   els.k8sProgressTitle.textContent = 'Cluster destroyed';
   const deleted = result.deleted || [];
@@ -1018,6 +1208,11 @@ async function submitK8sCreate() {
     showError(new Error('Pick a node.'));
     return;
   }
+  const net = selectedNetMode(els.k8sNet);
+  if (!net) {
+    setStatus(`Addressing mode "${els.k8sNet.value}" is not configured — run proxkey net ${els.k8sNet.value} setup.`);
+    return;
+  }
   const params = {
     endpoint,
     cluster: name,
@@ -1028,8 +1223,10 @@ async function submitK8sCreate() {
     mem: intField(els.k8sMem, 4096),
     disk: intField(els.k8sDisk, 10),
     addons: els.k8sAddons.value.trim(),
+    net,
   };
   showK8sProgress();
+  resetK8sNodeLines();
   renderK8sRunning('Starting…');
   setStatus(`Creating cluster ${name} on ${node}…`);
   const resp = await bg({ type: 'k8s-create', params });
@@ -1216,6 +1413,7 @@ els.newvm.addEventListener('click', () => {
 });
 els.vmClose.addEventListener('click', closeCreatePanel);
 els.vmCreate.addEventListener('click', submitCreate);
+els.vmNet.addEventListener('change', () => paintNetHint(els.vmNet, els.vmNetHint));
 els.vmName.addEventListener('input', validName);
 els.progressDismiss.addEventListener('click', () => {
   bg({ type: 'clear-spawn-state', endpoint: els.endpoint.value });
@@ -1231,6 +1429,7 @@ els.newk8s.addEventListener('click', () => {
 });
 els.k8sClose.addEventListener('click', closeK8sPanel);
 els.k8sCreate.addEventListener('click', submitK8sCreate);
+els.k8sNet.addEventListener('change', () => paintNetHint(els.k8sNet, els.k8sNetHint));
 els.k8sName.addEventListener('input', validClusterName);
 els.k8sRefreshClusters.addEventListener('click', () => loadClusters());
 els.k8sProgressDismiss.addEventListener('click', () => {

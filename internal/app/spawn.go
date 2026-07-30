@@ -1,11 +1,13 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/RavenOfTime/proxkey/internal/config"
@@ -51,6 +53,24 @@ const (
 	spawnIPProgressInterval = 30 * time.Second
 )
 
+// Clone lock handling. Proxmox locks the source template while a clone runs, so
+// concurrent clones from one template queue rather than overlap; these bound how
+// long a worker waits for its turn.
+// spareVMIDs are reserved beyond the guests actually wanted.
+//
+// /cluster/nextid is a read, not a reservation, and Proxmox offers no way to
+// reserve one — so an id chosen here can still be taken by somebody else's
+// concurrent create between the choice and the clone. Proxmox's own advice is to
+// treat that as "pick another id and try again", which needs spare ids to pick
+// from.
+const spareVMIDs = 4
+
+const cloneLockTimeout = 15 * time.Minute
+
+// cloneLockPoll is how often a blocked clone retries. A variable so tests can
+// drive the retry loop without real time passing.
+var cloneLockPoll = 5 * time.Second
+
 // agentSnippetRef is the cicustom vendor reference to agentSnippetName.
 const agentSnippetRef = "local:snippets/" + agentSnippetName
 
@@ -66,6 +86,21 @@ type SpawnOptions struct {
 	Storage   string // image storage; "" = auto-select an images-capable one
 	Template  string // "" or "auto" = find/bootstrap; a vmid = use that template
 	CIUser    string // cloud-init default user; "" = "ubuntu"
+
+	// IPConfig is the cloud-init ipconfig0 value, e.g.
+	// "ip=10.0.0.50/24,gw=10.0.0.1". Empty means DHCP, which is the default and
+	// what every spawn did before static addressing existed.
+	IPConfig string
+
+	// Nameserver is the cloud-init nameserver value (space-separated). Empty
+	// leaves the image's own resolver configuration alone.
+	Nameserver string
+
+	// KnownIP is the address the guest will have on boot, known in advance
+	// because IPConfig assigned it. Its presence is what lets the spawn skip
+	// address discovery entirely: there is nothing to find out, only a boot to
+	// wait for.
+	KnownIP string
 
 	// Progress, when non-nil, receives human-readable milestone messages as the
 	// spawn proceeds (template prep, clone, config, start, IP wait). It exists so
@@ -97,6 +132,10 @@ type SpawnResult struct {
 	Alias   string `json:"alias"`
 	User    string `json:"user"`
 	Warning string `json:"warning,omitempty"`
+
+	// OverlayIP is the guest's stable overlay address when it was spawned with
+	// --net nebula or --net tailscale, empty otherwise.
+	OverlayIP string `json:"overlay_ip,omitempty"`
 }
 
 // guestNamePattern is the charset a VM name must match. Proxmox names a QEMU
@@ -145,18 +184,30 @@ func TemplateName(version string) string {
 // The sshkeys value is double-encoded (EncodeSSHKeys) because Proxmox decodes
 // the form body once before storing it. cicustom is optional; when set it points
 // at the vendor snippet that installs qemu-guest-agent.
-func spawnConfigForm(name string, cores, memMB int, ciuser, pubkey, cicustom string) url.Values {
+//
+// ipconfig defaults to DHCP. A static value ("ip=10.0.0.50/24,gw=10.0.0.1") is
+// the same Proxmox field, which is why nothing else about the spawn changes: the
+// guest simply comes up on an address proxkey already knows. nameserver is only
+// emitted when set — an empty value is rejected by the API, and leaving the key
+// out keeps the image's own resolver configuration.
+func spawnConfigForm(name string, cores, memMB int, ciuser, pubkey, cicustom, ipconfig, nameserver string) url.Values {
+	if strings.TrimSpace(ipconfig) == "" {
+		ipconfig = "ip=dhcp"
+	}
 	form := url.Values{
 		"name":      {name},
 		"cores":     {strconv.Itoa(cores)},
 		"memory":    {strconv.Itoa(memMB)},
 		"ciuser":    {ciuser},
 		"sshkeys":   {proxmox.EncodeSSHKeys(pubkey)},
-		"ipconfig0": {"ip=dhcp"},
+		"ipconfig0": {ipconfig},
 		"agent":     {"1"},
 	}
 	if cicustom != "" {
 		form.Set("cicustom", "vendor="+cicustom)
+	}
+	if ns := strings.TrimSpace(nameserver); ns != "" {
+		form.Set("nameserver", ns)
 	}
 	return form
 }
@@ -202,6 +253,145 @@ func pickImageStorage(client *proxmox.Client, node string) (string, error) {
 	return "", fmt.Errorf("node %s has no active storage that accepts VM disks (content=images); pass --storage", node)
 }
 
+// spawnPrep is the work that is shared by every guest in one batch: the key to
+// inject, the API client, the storage and node address, the template to clone,
+// and the cloud-init snippet.
+//
+// It is separated from the per-guest work for one reason: a cluster create runs
+// N guests at once, and every item here is a once-per-batch decision that would
+// be wrong to repeat concurrently. Two workers bootstrapping "the template that
+// is missing" would build two templates; two workers writing the guest-agent
+// snippet would race on the same file on the node. Doing this once, up front,
+// removes the whole class of problem instead of locking around it.
+type spawnPrep struct {
+	client   *proxmox.Client
+	node     string
+	storage  string
+	nodeIP   string
+	tplID    int
+	cicustom string
+	pubkey   string
+	ciuser   string
+	warnings []string
+}
+
+// prepareSpawn performs the shared preparation for one or more guests on a node.
+func prepareSpawn(ep config.Endpoint, node, version, storage, templateOpt, ciuser string, progress func(string)) (spawnPrep, error) {
+	prep := spawnPrep{node: node, ciuser: ciuser}
+
+	pubkey, err := secretive.PublicKey()
+	if err != nil {
+		return prep, err
+	}
+	prep.pubkey = pubkey
+
+	client, err := ClientFor(ep)
+	if err != nil {
+		return prep, err
+	}
+	prep.client = client
+
+	prep.storage = storage
+	if prep.storage == "" {
+		if prep.storage, err = pickImageStorage(client, node); err != nil {
+			return prep, err
+		}
+	}
+
+	// The node address is needed for template bootstrap, the guest-agent snippet,
+	// and neighbour-table IP discovery, so resolve it once.
+	nodeIP, nodeIPErr := resolveNodeIP(client, ep, node)
+	prep.nodeIP = nodeIP
+
+	if progress != nil {
+		progress(fmt.Sprintf("preparing the Ubuntu %s template on %s (the first spawn downloads the cloud image on the node, which can take a few minutes)", version, node))
+	}
+	prep.tplID, err = ensureTemplate(client, ep, node, version, prep.storage, templateOpt, nodeIP, nodeIPErr)
+	if err != nil {
+		return prep, err
+	}
+
+	// Ensure the qemu-guest-agent vendor snippet exists on the node. This is
+	// best-effort: without it the VM still boots SSH-ready via the injected key,
+	// it just will not auto-install the agent, so a failure becomes a warning
+	// rather than aborting a VM that is otherwise fine.
+	prep.cicustom = agentSnippetRef
+	if nodeIPErr != nil {
+		prep.cicustom = ""
+		prep.warnings = append(prep.warnings, fmt.Sprintf("could not reach node %s to install the guest-agent snippet (%v); "+
+			"the VM will boot without qemu-guest-agent", node, nodeIPErr))
+	} else if err := ensureAgentSnippet(ep, nodeIP); err != nil {
+		prep.cicustom = ""
+		prep.warnings = append(prep.warnings, fmt.Sprintf("could not write the guest-agent cloud-init snippet on %s (%v); "+
+			"the VM will boot without qemu-guest-agent (install it by hand, or fix snippets storage and re-spawn)", node, err))
+	}
+	return prep, nil
+}
+
+// reserveVMIDs returns n distinct, currently-free vmids, plus spares.
+//
+// /cluster/nextid is a READ of the lowest free id, not a reservation: asking for
+// it N times concurrently returns the same number N times, and the clones would
+// collide. Proxmox has no reservation API at all — its own guidance is to pick an
+// id, try, and pick another if the create is rejected. So the ids are chosen here
+// in one pass — start at nextid and walk upward past anything the cluster already
+// uses — and handed to the workers through a pool that can supply a replacement
+// when one turns out to be taken after all.
+func reserveVMIDs(client *proxmox.Client, n int) ([]int, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	next, err := client.ClusterNextID()
+	if err != nil {
+		return nil, fmt.Errorf("allocate vmid: %w", err)
+	}
+	resources, err := client.ClusterResources()
+	if err != nil {
+		return nil, fmt.Errorf("list guests to allocate vmids: %w", err)
+	}
+	used := make(map[int]bool, len(resources))
+	for _, r := range resources {
+		used[r.VMID] = true
+	}
+	ids := make([]int, 0, n)
+	for id := next; len(ids) < n; id++ {
+		if id > 999999999 {
+			return nil, fmt.Errorf("ran out of vmids looking for %d free ids from %d", n, next)
+		}
+		if !used[id] {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// vmidPool hands out reserved vmids, and a replacement when one is refused.
+type vmidPool struct {
+	mu  sync.Mutex
+	ids []int
+}
+
+// newVMIDPool reserves ids for n guests plus a few spares.
+func newVMIDPool(client *proxmox.Client, n int) (*vmidPool, error) {
+	ids, err := reserveVMIDs(client, n+spareVMIDs)
+	if err != nil {
+		return nil, err
+	}
+	return &vmidPool{ids: ids}, nil
+}
+
+// next takes the lowest unused reserved id.
+func (p *vmidPool) next() (int, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.ids) == 0 {
+		return 0, false
+	}
+	id := p.ids[0]
+	p.ids = p.ids[1:]
+	return id, true
+}
+
 // Spawn creates a new Ubuntu Server VM on the endpoint's node from a cloud image
 // template, injecting the Secretive public key at creation, and returns once the
 // VM is started and (best effort) its IP is known.
@@ -224,6 +414,27 @@ func Spawn(cfg *config.Config, ep config.Endpoint, opts SpawnOptions) (SpawnResu
 	if err != nil {
 		return SpawnResult{}, err
 	}
+	ciuser := opts.CIUser
+	if ciuser == "" {
+		ciuser = defaultCIUser
+	}
+	prep, err := prepareSpawn(ep, opts.Node, version, opts.Storage, opts.Template, ciuser, opts.progress)
+	if err != nil {
+		return SpawnResult{}, err
+	}
+	pool, err := newVMIDPool(prep.client, 1)
+	if err != nil {
+		return SpawnResult{}, err
+	}
+	return spawnFromPrep(context.Background(), ep, prep, opts, pool)
+}
+
+// spawnFromPrep creates one guest from shared preparation. It is the per-node
+// half of a spawn, and the unit a parallel cluster create runs N of at once.
+//
+// ctx cuts the long waits short: when one node fails a cluster build, the others
+// stop waiting on boots and leases that no longer matter.
+func spawnFromPrep(ctx context.Context, ep config.Endpoint, prep spawnPrep, opts SpawnOptions, pool *vmidPool) (SpawnResult, error) {
 	cores := opts.Cores
 	if cores <= 0 {
 		cores = defaultSpawnCores
@@ -238,71 +449,30 @@ func Spawn(cfg *config.Config, ep config.Endpoint, opts SpawnOptions) (SpawnResu
 	}
 	ciuser := opts.CIUser
 	if ciuser == "" {
+		ciuser = prep.ciuser
+	}
+	if ciuser == "" {
 		ciuser = defaultCIUser
 	}
+	node, client := prep.node, prep.client
 
-	pubkey, err := secretive.PublicKey()
+	// Shared-preparation warnings belong to every guest built from it.
+	warnings := append([]string{}, prep.warnings...)
+
+	// Clone the template. The id is settled inside, because an id can be taken
+	// between reserving it and using it.
+	vmid, upid, err := cloneWithRetry(ctx, client, node, prep.tplID, opts.Name, prep.storage, pool, opts.progress)
 	if err != nil {
 		return SpawnResult{}, err
-	}
-	client, err := ClientFor(ep)
-	if err != nil {
-		return SpawnResult{}, err
-	}
-	node := opts.Node
-
-	storage := opts.Storage
-	if storage == "" {
-		if storage, err = pickImageStorage(client, node); err != nil {
-			return SpawnResult{}, err
-		}
-	}
-
-	// The node address is needed for template bootstrap, the guest-agent snippet,
-	// and neighbour-table IP discovery, so resolve it once.
-	nodeIP, nodeIPErr := resolveNodeIP(client, ep, node)
-
-	// Ensure the template exists (find, or bootstrap it over node SSH).
-	opts.progress(fmt.Sprintf("preparing the Ubuntu %s template on %s (the first spawn downloads the cloud image on the node, which can take a few minutes)", version, node))
-	tplID, err := ensureTemplate(client, ep, node, version, storage, opts.Template, nodeIP, nodeIPErr)
-	if err != nil {
-		return SpawnResult{}, err
-	}
-
-	// Ensure the qemu-guest-agent vendor snippet exists on the node. This is
-	// best-effort: without it the VM still boots SSH-ready via the injected key,
-	// it just will not auto-install the agent, so a failure becomes a warning
-	// rather than aborting a VM that is otherwise fine.
-	var warnings []string
-	cicustom := agentSnippetRef
-	if nodeIPErr != nil {
-		cicustom = ""
-		warnings = append(warnings, fmt.Sprintf("could not reach node %s to install the guest-agent snippet (%v); "+
-			"the VM will boot without qemu-guest-agent", node, nodeIPErr))
-	} else if err := ensureAgentSnippet(ep, nodeIP); err != nil {
-		cicustom = ""
-		warnings = append(warnings, fmt.Sprintf("could not write the guest-agent cloud-init snippet on %s (%v); "+
-			"the VM will boot without qemu-guest-agent (install it by hand, or fix snippets storage and re-spawn)", node, err))
-	}
-
-	// Allocate an id and clone the template.
-	vmid, err := client.ClusterNextID()
-	if err != nil {
-		return SpawnResult{}, fmt.Errorf("allocate vmid: %w", err)
-	}
-	opts.progress(fmt.Sprintf("cloning the template to vmid %d", vmid))
-	upid, err := client.CloneQemu(node, tplID, vmid, opts.Name, storage)
-	if err != nil {
-		return SpawnResult{}, fmt.Errorf("clone template %d -> %d: %w", tplID, vmid, err)
 	}
 	if err := client.WaitTask(node, upid, 10*time.Minute); err != nil {
 		return SpawnResult{}, fmt.Errorf("clone: %w", err)
 	}
 
-	// Apply cloud-init config: identity, sizing, key, DHCP, agent, and the
+	// Apply cloud-init config: identity, sizing, key, networking, agent, and the
 	// guest-agent snippet.
 	opts.progress("applying cloud-init configuration")
-	form := spawnConfigForm(opts.Name, cores, memMB, ciuser, pubkey, cicustom)
+	form := spawnConfigForm(opts.Name, cores, memMB, ciuser, prep.pubkey, prep.cicustom, opts.IPConfig, opts.Nameserver)
 	if err := client.SetQemuConfig(node, vmid, form); err != nil {
 		return SpawnResult{}, fmt.Errorf("configure vmid %d: %w", vmid, err)
 	}
@@ -327,17 +497,36 @@ func Spawn(cfg *config.Config, ep config.Endpoint, opts SpawnOptions) (SpawnResu
 	res := proxmox.Resource{Type: "qemu", VMID: vmid, Name: opts.Name, Node: node, Status: "running"}
 	result := SpawnResult{VMID: vmid, Name: opts.Name, Node: node, Alias: opts.Name, User: ciuser}
 
-	// Discovery leans on the guest agent, which only answers once cloud-init has
-	// installed it (minutes on a 26.04 first boot), so poll before falling back to
-	// the ARP path. The wait returns the instant the agent (or ARP) yields an
-	// address, so a fast VM is not held back by the long ceiling.
-	opts.progress("waiting for the VM to obtain an IP address (first boot installs the guest agent, which can take several minutes)")
-	host, ipErr := waitForQemuIP(client, ep, res, spawnIPWaitTimeout, opts.progress)
-	if ipErr != nil {
-		warnings = append(warnings, fmt.Sprintf("VM is up but its IP could not be determined yet (%v); "+
-			"once it finishes booting, run: proxkey keyify %d --host <ip>", ipErr, vmid))
-		result.Warning = strings.Join(warnings, "; ")
-		return result, nil
+	// Finding the guest's address is the slowest part of a spawn — unless it was
+	// never in question. With a static address cloud-init was told what to use, so
+	// there is nothing to discover and the only thing left to wait for is the boot
+	// itself, which is watched directly on the SSH port. That removes the entire
+	// guest-agent/DHCP-lease dependency and the minutes that go with it.
+	var host string
+	if opts.KnownIP != "" {
+		opts.progress(fmt.Sprintf("waiting for %s to finish booting (its address %s was assigned at creation, so there is nothing to discover)", opts.Name, opts.KnownIP))
+		if err := waitForGuestBoot(ctx, opts.KnownIP, spawnIPWaitTimeout, opts.progress); err != nil {
+			warnings = append(warnings, fmt.Sprintf("VM is up with the static address %s but did not answer on ssh yet (%v); "+
+				"once it finishes booting, run: proxkey keyify %d --host %s", opts.KnownIP, err, vmid, opts.KnownIP))
+			result.Host = opts.KnownIP
+			result.Warning = strings.Join(warnings, "; ")
+			return result, nil
+		}
+		host = opts.KnownIP
+	} else {
+		// Discovery leans on the guest agent, which only answers once cloud-init has
+		// installed it (minutes on a 26.04 first boot), so poll before falling back to
+		// the ARP path. The wait returns the instant the agent (or ARP) yields an
+		// address, so a fast VM is not held back by the long ceiling.
+		opts.progress("waiting for the VM to obtain an IP address (first boot installs the guest agent, which can take several minutes)")
+		var ipErr error
+		host, ipErr = waitForQemuIP(ctx, client, ep, res, spawnIPWaitTimeout, opts.progress)
+		if ipErr != nil {
+			warnings = append(warnings, fmt.Sprintf("VM is up but its IP could not be determined yet (%v); "+
+				"once it finishes booting, run: proxkey keyify %d --host <ip>", ipErr, vmid))
+			result.Warning = strings.Join(warnings, "; ")
+			return result, nil
+		}
 	}
 	result.Host = host
 
@@ -366,6 +555,96 @@ func Spawn(cfg *config.Config, ep config.Endpoint, opts SpawnOptions) (SpawnResu
 	}
 	result.Warning = strings.Join(warnings, "; ")
 	return result, nil
+}
+
+// cloneWithRetry submits a clone, taking an id from the pool and retrying on the
+// two transient conditions a parallel build actually hits.
+//
+// Contrary to the common folklore, full clones from a STOPPED template do run in
+// parallel: Proxmox takes only a SHARED lock on the source when it is not
+// running, and the storage lock covers image allocation rather than the long
+// copy. What does bite is:
+//
+//   - storage lock contention. The allocation lock has a ~10s timeout, and enough
+//     simultaneous clones against one storage will exhaust it
+//     ("got lock request timeout"). Retrying is the right answer, and capping
+//     concurrency (see parallel.go) is what stops it happening.
+//   - an id that was free when it was reserved and is not any more. Proxmox has
+//     no reservation API, so this is unavoidable rather than a bug; the fix is to
+//     take another id, which is what the spare ids exist for.
+//
+// Note also that a clone's HTTP 200 means "the task started", not "the clone
+// worked" — the caller must poll the task, which WaitTask does.
+func cloneWithRetry(ctx context.Context, client *proxmox.Client, node string, tplID int, name, storage string, pool *vmidPool, progress func(string)) (int, string, error) {
+	vmid, ok := pool.next()
+	if !ok {
+		return 0, "", fmt.Errorf("ran out of reserved vmids while creating %s", name)
+	}
+	deadline := time.Now().Add(cloneLockTimeout)
+	announced := false
+	for attempt := 1; ; attempt++ {
+		if progress != nil {
+			progress(fmt.Sprintf("cloning the template to vmid %d", vmid))
+		}
+		upid, err := client.CloneQemu(node, tplID, vmid, name, storage)
+		if err == nil {
+			return vmid, upid, nil
+		}
+		msg := err.Error()
+
+		// The id was taken between reserving it and using it. Take another rather
+		// than failing a build over a race Proxmox gives no way to avoid.
+		if looksLikeVMIDTaken(msg) {
+			nextID, ok := pool.next()
+			if !ok {
+				return 0, "", fmt.Errorf("clone template %d -> %d: %w (and no spare vmids are left to retry with)", tplID, vmid, err)
+			}
+			logging.Info("vmid was taken between reservation and clone, using a spare",
+				"name", name, "taken", vmid, "retry_with", nextID)
+			vmid = nextID
+			continue
+		}
+
+		if !looksLikeGuestLocked(msg) || time.Now().After(deadline) {
+			return 0, "", fmt.Errorf("clone template %d -> %d: %w", tplID, vmid, err)
+		}
+		if !announced && progress != nil {
+			progress("waiting for the storage lock (several clones are allocating at once)")
+			announced = true
+		}
+		logging.Debug("clone blocked by a lock, retrying",
+			"template", tplID, "vmid", vmid, "attempt", attempt, "err", msg)
+		if !sleepCtx(ctx, cloneLockPoll) {
+			return 0, "", fmt.Errorf("clone template %d -> %d: cancelled while waiting for the lock", tplID, vmid)
+		}
+	}
+}
+
+// looksLikeVMIDTaken reports whether a clone was refused because the target id is
+// no longer free. Proxmox rejects it either at submit ("config file already
+// exists") or, when another create holds the new id's lock, as a lock timeout on
+// that id.
+func looksLikeVMIDTaken(msg string) bool {
+	m := strings.ToLower(msg)
+	return strings.Contains(m, "config file already exists") ||
+		strings.Contains(m, "already exists")
+}
+
+// looksLikeGuestLocked reports whether a Proxmox error is the transient "someone
+// else is using this guest" condition, as opposed to a real failure.
+func looksLikeGuestLocked(msg string) bool {
+	m := strings.ToLower(msg)
+	for _, marker := range []string{
+		"is locked",         // "VM is locked (clone)"
+		"got timeout",       // "can't lock file '...' - got timeout"
+		"unable to acquire", // lock acquisition failures
+		"lock_file_full",    // internal lock helper name seen in some releases
+	} {
+		if strings.Contains(m, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // ensureTemplate resolves the template to clone. An explicit --template vmid is
@@ -523,7 +802,7 @@ func nodeRunOnce(ep config.Endpoint, nodeIP, script string) (string, error) {
 // than at the next progress tick. progress, if non-nil, is called about every
 // spawnIPProgressInterval with the elapsed time so a multi-minute wait reads as
 // in-progress instead of hung.
-func waitForQemuIP(client *proxmox.Client, ep config.Endpoint, res proxmox.Resource, timeout time.Duration, progress func(string)) (string, error) {
+func waitForQemuIP(ctx context.Context, client *proxmox.Client, ep config.Endpoint, res proxmox.Resource, timeout time.Duration, progress func(string)) (string, error) {
 	start := time.Now()
 	deadline := start.Add(timeout)
 	nextProgress := start.Add(spawnIPProgressInterval)
@@ -544,6 +823,10 @@ func waitForQemuIP(client *proxmox.Client, ep config.Endpoint, res proxmox.Resou
 			progress(fmt.Sprintf("still waiting for the VM's IP (%s elapsed, up to %s more; the guest agent answers once cloud-init installs it)", elapsed, remaining))
 			nextProgress = now.Add(spawnIPProgressInterval)
 		}
-		time.Sleep(5 * time.Second)
+		// Stop waiting on a VM nobody needs any more: in a parallel create another
+		// node may already have failed the build.
+		if !sleepCtx(ctx, 5*time.Second) {
+			return "", fmt.Errorf("cancelled while waiting for the VM's IP: %w", lastErr)
+		}
 	}
 }

@@ -20,3 +20,18 @@ func TestSplitAddons(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitIPRange(t *testing.T) {
+	start, end, err := splitIPRange(" 10.42.0.50 - 10.42.0.99 ")
+	if err != nil {
+		t.Fatalf("splitIPRange: %v", err)
+	}
+	if start != "10.42.0.50" || end != "10.42.0.99" {
+		t.Errorf("got %q-%q", start, end)
+	}
+	for _, bad := range []string{"", "10.42.0.50", "-10.42.0.99", "10.42.0.50-"} {
+		if _, _, err := splitIPRange(bad); err == nil {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+}

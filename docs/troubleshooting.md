@@ -60,6 +60,11 @@ post-processing. Scrubbed before anything reaches disk:
 - **microk8s join** tokens and fingerprints (the reachable `host:25000` is kept).
 - **kubeconfig** material: PEM blocks, `certificate-authority-data`,
   `client-certificate-data`, `client-key-data`, and bearer `token:` values.
+- **Tailscale auth keys** — both by shape (`tskey-auth-…`) and by flag name
+  (`--auth-key=…`, `--authkey …`, `TS_AUTHKEY=…`), the latter covering a
+  self-hosted control server's opaque keys, which have no recognisable shape.
+  The key is also never put on a command line on the node, so it does not reach
+  `ps` there either.
 
 IP addresses and hostnames are **kept** — they are your own infrastructure and
 are what makes the log useful. If you are still cautious, skim the tail before
@@ -202,17 +207,34 @@ and once for the VM, and a three-node k8s create prompts about once per node.
 The master lingers for **10 minutes** after its last use (`ControlPersist`), then
 tears itself down. Because the socket lives in `~/.ssh/proxkey-*`, a second
 proxkey command within that window reuses the still-open master and prompts
-**zero** times.
+**zero** times. If a master is reaped while its node sits idle — a follower waits
+out the seed's microk8s install, say — proxkey notices and re-opens it rather
+than quietly falling back to an unmultiplexed connection per command.
+
+**One prompt at a time.** Those master connections are the only place proxkey
+authenticates, and it admits exactly one of them at a time across the whole
+process. That matters on a parallel build: four nodes contacted at once would
+otherwise raise four Secure Enclave requests together, and macOS shows one
+biometric prompt at a time, so the other three would queue up unseen and time out
+while you answered the first. Nothing else is serialised — the clones, boots and
+installs still run four-wide.
 
 To turn multiplexing off — for example to watch a single connection in isolation
 while debugging — set `PROXKEY_NO_MUX=1`. proxkey then makes a fresh direct
 connection for every command, exactly as it did before, and Secretive prompts for
-each one.
+each one (still one at a time).
 
 If you would rather not be prompted at all, that is a **Secretive** setting, not a
-proxkey one: open Secretive, edit the key, and turn off "require authentication"
-(or extend how long an approval is remembered). That trades a security check —
-Touch ID / approval on each use — for convenience; it is your call, and it is
+proxkey one. Open Secretive and edit the key, then either:
+
+- **lengthen how long an approval is remembered** — Secretive can keep an approval
+  valid for a set period, so one Touch ID at the start of a build covers every
+  host in it. This is the setting most people want: the check still happens, just
+  once per session rather than once per host; or
+- **turn off "require authentication before use"** entirely, which removes the
+  prompt for good.
+
+Both trade a per-use security check for convenience; it is your call, and it is
 independent of the multiplexing above.
 
 ## A long run died with `agent refused operation` / `signing failed`
@@ -228,8 +250,15 @@ sign_and_send_pubkey: signing failed for ECDSA ... from agent: agent refused ope
 ... Permission denied (publickey).
 ```
 
-proxkey now treats this as **transient** rather than fatal. When it detects an
-agent refusal it:
+You may instead see the *server* give up first, which looks like this and means
+the same thing — sshd stops waiting after 120 seconds (`LoginGraceTime`) if the
+approval has not landed:
+
+```
+Connection closed by 10.0.0.86 port 22
+```
+
+proxkey treats both as **transient** rather than fatal. When it detects one it:
 
 - narrates a retry to the run's progress stream (CLI output and the extension's
   progress events): *"SSH key approval was declined or timed out — approve the
@@ -243,9 +272,9 @@ the run continues where it left off — the retry re-opens the shared master, so
 every later command on the run reuses it with no further prompts. After three
 refusals proxkey gives up with a message explaining the approval flow.
 
-This only applies to an **agent refusal**. A genuine `Permission denied
-(publickey)` with no agent-refusal marker — the key is simply not authorized on
-that host — is **not** retried and fails immediately, as before.
+This only applies to an **agent refusal** or a login that ran out of grace. A
+genuine `Permission denied (publickey)` with no such marker — the key is simply
+not authorized on that host — is **not** retried and fails immediately, as before.
 
 To avoid the prompt (and these retries) entirely, disable per-use authentication
 for the key in Secretive, as described in the previous section.
@@ -499,6 +528,87 @@ ssh <cluster>-1 sudo snap changes           # snap install progress
 journalctl -u snap.microk8s.daemon-kubelite -n50   # on the node
 ```
 
+## When does `k8s create` ask for key approvals?
+
+Once per host, at one predictable moment, one at a time.
+
+After the VMs are created and have addresses — and before the long overlay
+enrolment and microk8s installs — `k8s create` authenticates to each node in
+turn, announcing it:
+
+```
+  authenticating to each node in turn — approve the SSH key prompt if one appears...
+  [lab-1] authenticating (approve the SSH key prompt if shown)...
+  [lab-1] authenticated
+  [lab-2] authenticating (approve the SSH key prompt if shown)...
+```
+
+So a three-node create asks for approximately four approvals (the PVE node plus
+one per guest), back to back, at a point in the build where you are expecting
+them. Every later command on the run reuses those connections and prompts for
+nothing.
+
+Two things make this reliable, and both are worth knowing about when something
+looks wrong:
+
+- **Only one approval is ever outstanding.** proxkey holds a process-wide gate
+  around the authenticating connection, so however many nodes are building in
+  parallel, exactly one Secure Enclave request is in flight. macOS only shows one
+  biometric prompt at a time, and requests behind it used to age out unanswered.
+- **A refused or missed approval is retried, not fatal.** See
+  [the agent-refusal section](#a-long-run-died-with-agent-refused-operation--signing-failed).
+
+A node that has not finished booting when the warm-up reaches it is skipped
+(`[lab-3] not answering on ssh yet; its key approval will come later`) and asks
+for its approval when the stage that needs it gets there — still one at a time.
+
+`--concurrency` bounds how many nodes are **provisioned** at once; it has no
+effect on how many approvals you are asked for or when. To stop being asked at
+all, lengthen Secretive's approval-persistence window or disable per-use
+authentication for the key — see
+[the multiplexing section](#secretive-prompts-for-approval-many-times-during-one-command).
+
+## A node sits at "waiting for the storage lock"
+
+Expected under load, and not a fault. Full clones from a stopped template *do*
+overlap — Proxmox takes only a shared lock on the source. What serialises is the
+**storage allocation lock**, which has a ~10 second timeout; enough simultaneous
+clones against one storage exhaust it and Proxmox returns
+`got lock request timeout`. proxkey retries (up to 15 minutes) rather than
+failing the build.
+
+If this message dominates a build, your storage is the bottleneck:
+`--concurrency 2` may well finish sooner than `--concurrency 4`. Failures start
+being reported around 20-30 simultaneous clones, which is why proxkey caps at 16.
+
+## `config file already exists` / a vmid was taken
+
+Handled automatically. Proxmox has no way to reserve a vmid — `/cluster/nextid`
+is a read, not a reservation — so an id that was free when proxkey chose it can
+be taken by another operator or another tool before the clone runs. proxkey
+reserves four spare ids per build and retries at a spare.
+
+If you see this as a *failure*, the spares ran out, which means something else is
+creating guests rapidly against the same cluster. Retry when it settles.
+
+## `k8s create` failed and named one node
+
+```
+spawn lab-2: clone: ...
+```
+
+The first node to fail cancels the others, so the remaining nodes stop waiting on
+boots and leases for a build that is already dead. That is why you may see fewer
+messages from the other nodes than you expect — they were cancelled, not stuck.
+
+The VMs that were already created are **left in place** for inspection. Remove
+them before retrying, since create refuses to build over an existing cluster of
+the same name:
+
+```bash
+proxkey k8s destroy --name lab --yes
+```
+
 ## `k8s create` join fails
 
 A follower node runs `microk8s join <node1-ip>:25000/<token>/<fingerprint>`.
@@ -523,7 +633,9 @@ DHCP lease later changes, the merged kubeconfig points at the old IP and TLS
 verification fails (`x509: certificate is valid for <old-ip>, not <new-ip>`).
 
 Prevent it by giving the cluster VMs **DHCP reservations** so their addresses
-never move.
+never move — or build the cluster with [`--net`](#stable-addressing---net), which
+sidesteps the problem entirely by binding the cluster to addresses that do not
+change.
 
 If an IP already changed, refresh the certificate SANs on the affected node, then
 re-merge locally:
@@ -542,6 +654,198 @@ proxkey k8s config --name <cluster>
 regenerate. See the microk8s
 [certificate docs](https://microk8s.io/docs/command-reference) for the exact
 `refresh-certs` invocation on your release.
+
+## Stable addressing (`--net`)
+
+See [cli: net](cli.md#net) for what each mode does and how to choose. The
+failures below are the ones worth naming.
+
+### `--net static`: the range filled up
+
+Every address in the block is assigned to a guest proxkey can see. Check with:
+
+```bash
+proxkey net show
+```
+
+Then widen the range (`proxkey net static setup --range A-B`) or destroy guests
+you no longer need.
+
+**If the range looks empty but addresses collide anyway**, the range overlaps
+your DHCP pool. proxkey finds addresses in use by reading guests' cloud-init
+configuration and **cannot see a DHCP lease**. Move the range outside the pool.
+
+### `--net static`: the VM never answers on ssh
+
+In static mode there is no address to discover, so this is a boot or
+connectivity problem rather than a missing lease. The usual causes are a wrong
+`--gateway`, a wrong `--cidr` prefix length, or an address that is already in use
+by something proxkey could not see (see above). Open the VM's console in the
+Proxmox UI and check `ip -4 addr` and `ip route`.
+
+### `--net tailscale`: `no tailnet auth key is stored`
+
+The key lives in the macOS Keychain, not `config.json`. Store it with
+`proxkey net tailscale setup`, or set `PROXKEY_TAILSCALE_AUTHKEY`.
+
+### `--net tailscale`: nodes disappear from the tailnet after a reboot
+
+You used an **ephemeral** auth key. Ephemeral nodes are removed 30–60 minutes
+after they go offline, which is exactly what a rebooting cluster node does — and
+the node loses its address, which the cluster has recorded permanently. Make a
+**reusable, pre-authorized, tagged** key instead and rebuild the cluster.
+
+### `--net tailscale`: enrolment fails on a brand-new Ubuntu release
+
+Tailscale publishes one apt repository per release codename. proxkey checks
+whether the guest's codename has one and falls back to the most recent LTS if
+not, so this should be rare — but if the fallback also fails, install Tailscale
+in the template by hand.
+
+### `--net tailscale`: cluster DNS or pod-to-pod networking broke
+
+Check whether `accept_routes` is on and some node on your tailnet advertises a
+subnet covering the pod CIDR (`10.1.0.0/16`) or service CIDR
+(`10.152.183.0/24`):
+
+```bash
+tailscale status --json | jq '.Peer[] | select(.PrimaryRoutes) | {name:.HostName, routes:.PrimaryRoutes}'
+```
+
+Turn `accept_routes` off unless you specifically need it.
+
+### Nebula-specific failures
+
+#### `--net nebula needs a nebula section ... and there is none`
+
+proxkey joins an overlay you already run; it will not create one. Run
+`proxkey net nebula setup` (it prompts for each value) or pass the flags directly.
+An interactive `k8s create --net nebula` offers to do this for you.
+
+#### `nebula-cert was not found in PATH or in <ca dir>`
+
+proxkey reads the certificate inventory and signs node certificates by shelling
+out to `nebula-cert`. Install it from the
+[Nebula releases](https://github.com/slackhq/nebula/releases), or drop the binary
+in the CA directory.
+
+#### `the overlay allocation range ... has no free address left`
+
+Every address in your configured block is held by a certificate in the CA
+directory. Check with:
+
+```bash
+proxkey net show             # prints free / total for the range
+```
+
+Then either widen the range (`proxkey net nebula setup --range A-B`) or delete
+`<name>.crt` / `<name>.key` pairs for hosts you have retired. **The CA directory
+is the allocation ledger** — a certificate you leave behind keeps its address
+reserved forever, which is usually what you want and occasionally not.
+
+#### `... came up on the overlay at X but could not reach the lighthouse at Y`
+
+The node installed and started Nebula but no traffic crossed the tunnel. proxkey
+fails here deliberately rather than building a cluster on an unreachable address.
+On the node:
+
+```bash
+sudo systemctl status nebula
+sudo journalctl -u nebula -n 50
+ip -4 addr show nebula1
+```
+
+proxkey prints all three of those for you when the probe gives up, so start by
+reading the failure itself rather than logging in.
+
+**Read the log before anything else — it separates the two causes.** An address
+that never appeared on `nebula1` means Nebula did not start. An address that
+appeared but cannot reach the lighthouse means the *handshake* never completed,
+and that looks like this:
+
+```
+Handshake message sent  handshake="map[stage:1 ...]"  vpnAddrs="[10.42.0.50]"
+Handshake message sent  handshake="map[stage:1 ...]"  vpnAddrs="[10.42.0.50]"   ← repeating
+Tunnel status  tunnelCheck="map[method:active state:dead]"
+```
+
+Stage 1 repeating every second with no stage 2, ending in `state:dead`, means the
+lighthouse's replies are not getting back. Usual causes, in order:
+
+1. **Two or more nodes bound the same UDP port behind one NAT.** They share a
+   single translation mapping at the gateway and evict each other, so each node's
+   reply is delivered to a sibling. On the lighthouse this shows as handshakes
+   from one public IP with a churn of source ports, and *no* tunnel ever going
+   live. proxkey builds nodes with `listen.port: 0` precisely to avoid this — if
+   `/etc/nebula/config.yml` on the nodes shows a shared fixed port, either
+   `nebula.listen_port` is pinned in `config.json` (unset it; see
+   [net nebula setup](cli.md#net-nebula-setup)) or the nodes predate this default
+   and should be re-created. A single host on a fixed port works fine, which is
+   why this only ever appears on multi-node builds.
+2. **The node cannot reach the lighthouse's underlay address** (`lighthouse_host`)
+   on UDP — check egress filtering. If so the lighthouse log shows nothing at all
+   from that node.
+3. **The lighthouse's own firewall does not admit the `k8s` group** proxkey
+   stamps into node certificates. Its `firewall.inbound` needs a rule matching
+   that group (or `host: any`).
+
+#### `<node> cannot reach <seed> at its overlay address`
+
+Both nodes are on the overlay but cannot talk to each other. Nebula has to
+hole-punch (or find them on the same LAN) before node-to-node traffic flows.
+Check that both nodes reached the lighthouse — it is what introduces peers to one
+another — and that UDP is not blocked between them. Nodes bind ephemeral ports,
+so filter on the lighthouse's port (`lighthouse_host`) for egress, not on a fixed
+node port.
+
+### `these nodes registered on a non-overlay address`
+
+The cluster is up but one or more nodes recorded a DHCP address, so it is **not**
+protected from a lease change. Confirm with:
+
+```bash
+kubectl --context proxkey-<name> get nodes -o wide
+```
+
+**Destroy and re-create the cluster.** This is not laziness: microk8s records a
+node's address at join time in dqlite's peer list, and the rebind that would fix
+it only ever happens on the *first* join of a fresh cluster. Patching it
+afterwards means hand-editing a replicated datastore.
+
+The usual cause is a node that was not on the overlay when it joined. Check the
+create output for an enrolment warning.
+
+### Pods can connect but large transfers hang
+
+An MTU mismatch. Pod packets must fit inside the overlay after Calico's VXLAN
+header: Nebula 1300 − 50 = **1250**; Tailscale 1280 − 50 = **1230**. Check it:
+
+```bash
+kubectl --context proxkey-<name> -n kube-system get configmap calico-config \
+  -o jsonpath='{.data.veth_mtu}'      # expect 1250 (nebula) or 1230 (tailscale)
+```
+
+If it reads `0`, Calico is auto-detecting — and it will get this wrong, because
+its default interface pattern matches neither a `nebula1` nor a `tailscale0` tun, so it measures the
+1500-byte DHCP NIC. Fix it:
+
+```bash
+kubectl --context proxkey-<name> -n kube-system patch configmap/calico-config \
+  --type merge -p '{"data":{"veth_mtu":"1250"}}'
+kubectl --context proxkey-<name> -n kube-system rollout restart daemonset calico-node
+```
+
+The new MTU applies to **new** workloads only — restart your pods.
+
+### kubectl works but points at a DHCP address
+
+Expected when this workstation is not itself on the overlay: proxkey checks
+whether it can reach the seed's overlay address on 16443 and falls back with a
+warning. Put this machine on the overlay, then:
+
+```bash
+proxkey k8s config --name <cluster>
+```
 
 ## `k8s config` says kubectl not found
 

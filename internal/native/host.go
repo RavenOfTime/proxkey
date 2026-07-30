@@ -304,6 +304,11 @@ func (h *Host) dispatch(req *Request) {
 			h.respondErr(req, errors.New("node is required"))
 			return
 		}
+		netMode, err := resolveNetMode(cfg, req.Net)
+		if err != nil {
+			h.respondErr(req, err)
+			return
+		}
 		if !h.tryStartOp("spawn " + name) {
 			h.respondErr(req, errOpBusy)
 			return
@@ -323,8 +328,8 @@ func (h *Host) dispatch(req *Request) {
 			DiskGB:    req.Disk,
 			Storage:   req.Storage,
 			Template:  "auto",
-		})
-		h.respondOK(req, map[string]any{"spawning": true, "endpoint": ep.Name, "name": name, "node": req.Node})
+		}, netMode)
+		h.respondOK(req, map[string]any{"spawning": true, "endpoint": ep.Name, "name": name, "node": req.Node, "net": string(netMode)})
 
 	case "k8sCreate":
 		ep, err := resolveEndpoint(cfg, req.Endpoint)
@@ -345,6 +350,11 @@ func (h *Host) dispatch(req *Request) {
 			h.respondErr(req, errors.New("node is required"))
 			return
 		}
+		netMode, err := resolveNetMode(cfg, req.Net)
+		if err != nil {
+			h.respondErr(req, err)
+			return
+		}
 		if !h.tryStartOp("k8s create " + cluster) {
 			h.respondErr(req, errOpBusy)
 			return
@@ -362,8 +372,30 @@ func (h *Host) dispatch(req *Request) {
 			DiskGB:    req.Disk,
 			Storage:   req.Storage,
 			Addons:    splitAddons(req.Addons),
+			Net:       netMode,
 		})
-		h.respondOK(req, map[string]any{"creating": true, "endpoint": ep.Name, "cluster": cluster, "node": req.Node})
+		h.respondOK(req, map[string]any{"creating": true, "endpoint": ep.Name, "cluster": cluster, "node": req.Node, "net": string(netMode)})
+
+	case "netInfo":
+		// Everything the popup needs to render a network-mode selector, and to
+		// label guests with their overlay address. All of it is local: the config
+		// says which modes are configured, and the Nebula CA directory already
+		// records name -> overlay address, so no guest is contacted and no API
+		// call is made. That is what makes this safe to call while painting a list.
+		data := map[string]any{"modes": app.NetStatus(cfg)}
+		if cfg.Nebula != nil {
+			if ips, err := app.NebulaAssignedIPs(*cfg.Nebula); err == nil {
+				data["overlayIPs"] = ips
+			} else {
+				// A missing nebula-cert or an unreadable CA directory must not fail
+				// the whole query — the mode list is still useful.
+				logging.Info("netInfo: could not read the nebula certificate inventory", "err", err.Error())
+				data["overlayIPs"] = map[string]string{}
+			}
+		} else {
+			data["overlayIPs"] = map[string]string{}
+		}
+		h.respondOK(req, data)
 
 	case "k8sList":
 		clusters, err := app.K8sList(cfg, req.Endpoint)
@@ -440,7 +472,7 @@ func (h *Host) dispatch(req *Request) {
 // event. It reuses h.wg so an in-flight spawn keeps the host process alive until
 // the VM is created even if Chrome disconnects mid-flight — the operation runs
 // to completion host-side regardless of the popup's lifetime.
-func (h *Host) startSpawn(cfg *config.Config, ep config.Endpoint, opts app.SpawnOptions) {
+func (h *Host) startSpawn(cfg *config.Config, ep config.Endpoint, opts app.SpawnOptions, netMode app.NetMode) {
 	endpoint := ep.Name
 	name := opts.Name
 	opts.Progress = func(msg string) {
@@ -452,7 +484,11 @@ func (h *Host) startSpawn(cfg *config.Config, ep config.Endpoint, opts app.Spawn
 	go func() {
 		defer h.wg.Done()
 		defer h.finishOp()
-		res, err := app.Spawn(cfg, ep, opts)
+		// SpawnWithNet is the same entry point the CLI uses, so a guest created
+		// from the popup gets exactly the addressing a guest created from the
+		// terminal does. The extension never supplies an explicit address — the
+		// form offers auto-allocation only — so the override is always empty.
+		res, err := app.SpawnWithNet(cfg, ep, opts, netMode, "")
 		if err != nil {
 			logging.Error("native host spawn failed", "endpoint", endpoint, "name", name, "err", err.Error())
 			h.event(map[string]any{
@@ -465,6 +501,9 @@ func (h *Host) startSpawn(cfg *config.Config, ep config.Endpoint, opts app.Spawn
 			"event": "spawn-done", "endpoint": endpoint,
 			"vmid": res.VMID, "name": res.Name, "node": res.Node,
 			"host": res.Host, "alias": res.Alias, "user": res.User,
+		}
+		if res.OverlayIP != "" {
+			frame["overlay_ip"] = res.OverlayIP
 		}
 		if res.Warning != "" {
 			frame["warning"] = res.Warning
@@ -549,14 +588,27 @@ func (h *Host) startK8sDestroy(cfg *config.Config, ep config.Endpoint, cluster s
 func k8sCreateDoneFrame(endpoint string, res app.K8sCreateResult) map[string]any {
 	nodes := make([]map[string]any, 0, len(res.Nodes))
 	for _, n := range res.Nodes {
-		nodes = append(nodes, map[string]any{
+		node := map[string]any{
 			"vmid": n.VMID, "name": n.Name, "node": n.Node, "host": n.Host, "role": n.Role,
-		})
+		}
+		// The overlay address is the stable one, so the popup shows it beside the
+		// DHCP lease rather than instead of it — both are true and they mean
+		// different things.
+		if n.OverlayIP != "" {
+			node["overlay_ip"] = n.OverlayIP
+		}
+		nodes = append(nodes, node)
 	}
 	frame := map[string]any{
 		"event": "k8s-done", "op": "create", "endpoint": endpoint,
 		"cluster": res.Cluster, "context": res.Context, "node1_ip": res.Node1IP,
 		"nodes": nodes, "addons": res.Addons, "config_merged": res.ConfigMerged,
+	}
+	if res.Net != "" {
+		frame["net"] = res.Net
+	}
+	if res.Network != "" {
+		frame["network"] = res.Network
 	}
 	if res.Warning != "" {
 		frame["warning"] = res.Warning
@@ -668,4 +720,32 @@ func eventFrame(ev app.WatchEvent) map[string]any {
 		}
 		return map[string]any{"event": "error", "message": msg}
 	}
+}
+
+// resolveNetMode validates a requested network mode from an untrusted caller and
+// confirms it is usable.
+//
+// Two gates, deliberately separate. The first is an allowlist: the popup is not
+// a trusted input surface, so an unknown value is rejected by name rather than
+// passed through to be interpreted somewhere further in. The second is the
+// configuration check, which matters more here than on the CLI: the CLI can
+// offer to run setup interactively, and the host cannot — there is nobody on the
+// other end of a pipe to answer a prompt — so it returns the exact command to
+// run and lets the extension show it.
+func resolveNetMode(cfg *config.Config, raw string) (app.NetMode, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return app.NetDHCP, nil
+	}
+	if !app.ValidNetMode(s) {
+		return "", fmt.Errorf("unknown network mode %q; want dhcp, static, nebula, or tailscale", s)
+	}
+	mode, err := app.ParseNetMode(s)
+	if err != nil {
+		return "", err
+	}
+	if err := app.CheckNetConfigured(cfg, mode); err != nil {
+		return "", err
+	}
+	return mode, nil
 }

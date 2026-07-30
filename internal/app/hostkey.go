@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/RavenOfTime/proxkey/internal/config"
@@ -210,7 +211,14 @@ func knownHostsPath() (string, error) {
 // pinHostKeysToFile appends entries for host to ~/.ssh/known_hosts, skipping any
 // already present and refusing (loudly, without overwriting) when an entry for
 // the same host and key type exists but differs.
+//
+// The whole cycle is under knownHostsMu: it reads known_hosts, merges, and
+// writes it back, which two nodes pinning at the same time during a parallel
+// create would otherwise interleave into a lost update — losing one guest's host
+// key and making its first ssh fail closed.
 func pinHostKeysToFile(host string, entries []hostKeyEntry) error {
+	knownHostsMu.Lock()
+	defer knownHostsMu.Unlock()
 	path, err := knownHostsPath()
 	if err != nil {
 		return err
@@ -238,6 +246,9 @@ func pinHostKeysToFile(host string, entries []hostKeyEntry) error {
 	logging.Info("guest host keys pinned to known_hosts", "host", host, "count", len(entries))
 	return nil
 }
+
+// knownHostsMu serializes read-modify-write of ~/.ssh/known_hosts.
+var knownHostsMu sync.Mutex
 
 // hostKeyState is the relationship between a wanted entry and known_hosts.
 type hostKeyState int

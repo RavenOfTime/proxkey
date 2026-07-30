@@ -22,6 +22,10 @@ import "regexp"
 //   - SSH public keys ("ssh-ed25519 AAAA... comment"): the base64 body is
 //     abbreviated to its first 16 characters so a key stays identifiable
 //     without logging the whole thing.
+//   - Tailscale auth keys ("tskey-auth-…"), and the value of any --authkey /
+//     --auth-key flag or TS_AUTHKEY variable — the latter covering a
+//     self-hosted control server's opaque pre-auth keys, which have no
+//     recognisable shape of their own.
 //   - Bare UUIDs, the shape of a Proxmox API token secret, in case one is
 //     logged on its own without the surrounding header.
 //
@@ -75,6 +79,17 @@ var redactors = []redactor{
 	// keeps ordinary API paths like "host:8006/api2/json/..." untouched.
 	{regexp.MustCompile(`(\bjoin\s+[\w.\-]+:\d+/)[A-Za-z0-9+/=._-]+`), "${1}" + placeholder},
 	{regexp.MustCompile(`(\b[\w.\-]+:25000/)[A-Za-z0-9+/=._-]+`), "${1}" + placeholder},
+
+	// Tailscale auth keys, by their documented prefix (tskey-auth-…,
+	// tskey-client-…). Matching the shape catches one wherever it appears — in a
+	// remote script, an error, or a stray echo — not only where we expected it.
+	{regexp.MustCompile(`\btskey-[A-Za-z0-9]+-[A-Za-z0-9_-]+`), placeholder},
+
+	// The value of an auth-key flag or environment variable, whatever its shape.
+	// This is what covers a self-hosted control server (Headscale), whose
+	// pre-auth keys are opaque hex with no recognisable prefix. The flag name is
+	// kept so the log still shows what was run.
+	{regexp.MustCompile(`(?i)(--auth-?key[= ]|\bTS_AUTHKEY=)\S+`), "${1}" + placeholder},
 
 	// Bare UUID — the shape of a Proxmox API token secret — in case one is
 	// logged on its own, outside the Authorization header handled above. UUIDs

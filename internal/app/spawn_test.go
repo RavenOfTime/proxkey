@@ -80,7 +80,7 @@ func TestTemplateName(t *testing.T) {
 // agent must be turned on so IP discovery and later keyify work.
 func TestSpawnConfigForm(t *testing.T) {
 	pub := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI+Ab/Cd= test@host"
-	form := spawnConfigForm("web", 2, 2048, "ubuntu", pub, agentSnippetRef)
+	form := spawnConfigForm("web", 2, 2048, "ubuntu", pub, agentSnippetRef, "", "")
 
 	if form.Get("name") != "web" {
 		t.Errorf("name = %q", form.Get("name"))
@@ -119,7 +119,7 @@ func TestSpawnConfigForm(t *testing.T) {
 // Without a snippet, cicustom must be omitted entirely — an empty value would
 // otherwise tell Proxmox to clear the auto-generated user-data.
 func TestSpawnConfigFormOmitsCicustomWhenEmpty(t *testing.T) {
-	form := spawnConfigForm("web", 2, 2048, "ubuntu", "ssh-ed25519 AAAA x", "")
+	form := spawnConfigForm("web", 2, 2048, "ubuntu", "ssh-ed25519 AAAA x", "", "", "")
 	if _, ok := form["cicustom"]; ok {
 		t.Errorf("cicustom must be absent when no snippet is used, got %q", form.Get("cicustom"))
 	}
@@ -155,5 +155,35 @@ func TestAgentSnippetScriptInstallsAgent(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Errorf("agent snippet script missing %q\n%s", want, script)
 		}
+	}
+}
+
+// A static spawn puts the address straight into the same Proxmox field DHCP
+// uses, which is why nothing else about the spawn has to change.
+func TestSpawnConfigFormStaticAddressing(t *testing.T) {
+	form := spawnConfigForm("web", 2, 2048, "ubuntu", "ssh-ed25519 AAAA x", "",
+		"ip=10.0.0.50/24,gw=10.0.0.1", "10.0.0.1 1.1.1.1")
+	if got := form.Get("ipconfig0"); got != "ip=10.0.0.50/24,gw=10.0.0.1" {
+		t.Errorf("ipconfig0 = %q", got)
+	}
+	if got := form.Get("nameserver"); got != "10.0.0.1 1.1.1.1" {
+		t.Errorf("nameserver = %q", got)
+	}
+}
+
+// An empty nameserver must be omitted entirely: the API rejects a blank value,
+// and leaving the key out preserves the image's own resolver configuration.
+func TestSpawnConfigFormOmitsEmptyNameserver(t *testing.T) {
+	form := spawnConfigForm("web", 2, 2048, "ubuntu", "ssh-ed25519 AAAA x", "", "ip=10.0.0.50/24", "  ")
+	if _, present := form["nameserver"]; present {
+		t.Errorf("an empty nameserver must not be sent at all, got %q", form.Get("nameserver"))
+	}
+}
+
+// The default is unchanged: no networking options means DHCP, exactly as before.
+func TestSpawnConfigFormDefaultsToDHCP(t *testing.T) {
+	form := spawnConfigForm("web", 2, 2048, "ubuntu", "ssh-ed25519 AAAA x", "", "", "")
+	if got := form.Get("ipconfig0"); got != "ip=dhcp" {
+		t.Errorf("ipconfig0 = %q, want ip=dhcp", got)
 	}
 }

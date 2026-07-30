@@ -51,6 +51,16 @@ type Request struct {
 	Nodes   int    `json:"nodes,omitempty"`
 	Addons  string `json:"addons,omitempty"`
 	Confirm string `json:"confirm,omitempty"`
+
+	// Net selects how the guest(s) get an address that does not change:
+	// dhcp (the default when omitted) | static | nebula | tailscale. It is used
+	// by "spawn" and "k8sCreate".
+	//
+	// The value arrives from a popup the host does not control, so it is checked
+	// against app.ValidNetMode rather than trusted, and the mode's configuration
+	// section is verified before any work starts — the host cannot prompt for a
+	// missing one over a pipe, so it returns the CLI command to run instead.
+	Net string `json:"net,omitempty"`
 }
 
 // Response is an outbound reply frame.

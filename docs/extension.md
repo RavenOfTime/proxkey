@@ -175,6 +175,73 @@ name. A confirmed destroy stops and deletes every `<name>-N` VM, removes the ssh
 config blocks, and deletes the local kube context — streaming progress and firing
 a notification exactly like a create.
 
+## Addressing (`--net` in the popup)
+
+Both create forms carry an **Addressing** selector, which is the popup's
+equivalent of the CLI's [`--net`](cli.md#net) flag:
+
+| Option | What it does |
+|---|---|
+| **DHCP lease (default)** | Unchanged behaviour: take a lease and treat it as stable. |
+| **Static LAN address** | A fixed LAN address assigned through cloud-init before the guest boots. Also skips the IP-discovery wait entirely. |
+| **Nebula overlay address** | A second, permanent address on your Nebula overlay. |
+| **Tailnet address** | A second, permanent address on your tailnet. |
+
+A mode with no configuration is **still listed, but disabled**, with a note
+naming the exact command to run:
+
+> Not configured — run `proxkey net nebula setup`
+
+That is deliberate. Configuring a mode is an interactive flow (it prompts for a
+lighthouse address, a CA directory, an auth key that must not be echoed), and
+there is nobody on the other end of a native-messaging pipe to answer a prompt —
+so the extension never attempts setup. It tells you what to run, once, in a
+terminal; after that the mode is available in the popup forever.
+
+The host enforces this independently of the popup. A request naming a mode it
+does not know is rejected against a fixed allowlist, and a request naming a mode
+with no configuration is rejected with that same actionable message — the popup's
+disabled option is a convenience, not the security boundary.
+
+**No `--ip` override in the popup.** Static mode auto-allocates only. The CLI has
+`proxkey spawn --ip <addr>` for the case where you must pin a specific address;
+the form stays simple.
+
+### Where addresses are shown
+
+- **Guest actions panel** — a guest whose name matches a certificate in your
+  Nebula CA directory gets an `overlay 10.42.0.x` badge. This is read from
+  the CA directory, not from the guest, so it costs nothing and works even when
+  the guest is off.
+- **Cluster result** — each node line shows `<overlay> (overlay) · <lease>`. Both
+  are true and they mean different things: the lease is how proxkey reaches the
+  guest today, the overlay address is what the cluster is built on and will not
+  change.
+- **VM result** — the spawn summary appends `overlay <addr>` when one was
+  assigned.
+
+Tailnet addresses are **not** shown in the guest list: unlike Nebula there is no
+local ledger to read, and learning one would mean contacting the guest. The
+address is reported in the create result, where it is already known.
+
+### Per-node progress during a cluster build
+
+Nodes are provisioned in parallel, so progress arrives interleaved and prefixed
+by the host (`[lab-2] installing microk8s…`). The popup parses that prefix and
+keeps **one line per node**, sorted by name, under the build-wide headline:
+
+```
+Creating cluster…
+provisioning 3 nodes, up to 4 at a time...
+  lab-1   waiting for the VM to obtain an IP address …
+  lab-2   cloning the template to vmid 105
+  lab-3   on the overlay at 10.42.0.52
+```
+
+Without this the single status line would flicker between nodes and show only
+whichever message arrived last. The block is cleared when the run finishes, so a
+result or an error is never shown under stale chatter.
+
 ## Wizard integration
 
 Injects a **⚡ Keyify after create** checkbox into the Proxmox create wizard.
@@ -213,6 +280,33 @@ control, so the background service worker treats it as untrusted: it accepts
 exactly one message type from a content script (`wizard-armed`) and rejects
 everything else, including all native-host commands. The endpoint is derived from
 the tab's own origin, never from the message.
+
+## Manual test checklist (addressing)
+
+There is no JavaScript test harness in this repo, so the popup side is verified
+by hand. The host side is covered by Go tests
+(`internal/native/host_test.go`, `internal/app/netmode_test.go`).
+
+1. **No modes configured.** Open both create forms. The selector lists all four
+   options; `static`, `nebula` and `tailscale` are disabled and each shows its
+   `proxkey net <mode> setup` hint when selected. Only DHCP submits.
+2. **One mode configured.** Run `proxkey net static setup`, reopen the popup
+   (netInfo is cached per popup session), and confirm `static` is now selectable
+   with a descriptive hint instead of the setup command.
+3. **Selection persists.** Pick a mode, switch panels (VM ↔ cluster), come back;
+   the selection survives a repaint and falls back to DHCP if the mode became
+   unavailable.
+4. **Submission carries it.** With the service worker console open, submit a
+   create and confirm the outgoing frame includes `"net": "<mode>"`, and the
+   acknowledgement echoes it.
+5. **Host rejects a bad value.** In the service worker console:
+   `chrome.runtime.sendMessage({type:'rpc', cmd:'spawn', params:{endpoint:'…', name:'x', node:'…', net:'wireguard'}})`
+   must come back with an error naming the valid modes.
+6. **Overlay badge.** With a Nebula CA directory holding a certificate whose name
+   matches a guest, expand that guest's row and confirm the `overlay <addr>`
+   badge. A guest with no matching certificate shows no badge.
+7. **Per-node progress.** During a cluster create, confirm one line per node that
+   updates in place, and that the block disappears when the run ends.
 
 ## Known limitations
 

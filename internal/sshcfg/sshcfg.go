@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // IdentityAgent is the Secretive agent socket used for every generated block.
@@ -266,8 +267,21 @@ func writeConf(content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
 }
 
+// fileMu serializes the read-modify-write cycles below.
+//
+// Every mutation here is read the whole file, edit it in memory, write it back.
+// That is a lost-update race the moment two goroutines do it at once — which is
+// exactly what a parallel cluster create does, with N nodes each writing their
+// own Host block. The lock is process-local and the critical sections are a few
+// milliseconds of file I/O, so it costs nothing and removes the whole class of
+// bug. (It does not defend against two proxkey PROCESSES racing; that has always
+// been true and is not what parallelism introduced.)
+var fileMu sync.Mutex
+
 // WriteBlock upserts a block into proxkey.conf on disk.
 func WriteBlock(b Block) error {
+	fileMu.Lock()
+	defer fileMu.Unlock()
 	content, err := readConf()
 	if err != nil {
 		return err
@@ -278,6 +292,8 @@ func WriteBlock(b Block) error {
 // RemoveBlock removes the block for endpoint/vmid from proxkey.conf. Returns
 // whether a block was removed.
 func RemoveBlock(endpoint string, vmid int) (bool, error) {
+	fileMu.Lock()
+	defer fileMu.Unlock()
 	content, err := readConf()
 	if err != nil {
 		return false, err

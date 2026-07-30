@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,13 +33,19 @@ import (
 // Placement: every SSH run site first calls establishMaster (mux.go), whose
 // single background master is the one connection that actually authenticates
 // when multiplexing is available; the command that follows attaches to it
-// without prompting. So the refusal surfaces either at the master (its failure
-// is silent, and the following direct command then refuses too) or, with
-// multiplexing off (PROXKEY_NO_MUX / unavailable), at the command itself.
-// Wrapping the whole run-site body — establishMaster plus the command — in
-// withAgentRetry therefore covers both: a retry re-drives establishMaster, so a
-// later approval brings the shared master up and every subsequent command on the
-// run attaches to it for free.
+// without prompting. So the refusal surfaces either at the master (which now
+// reports it, rather than failing silently and leaving the following direct
+// command to refuse too) or, with multiplexing off (PROXKEY_NO_MUX /
+// unavailable), at the command itself. Wrapping the whole run-site body —
+// establishMaster plus the command — in withAgentRetry therefore covers both.
+//
+// A retry genuinely re-drives establishMaster, so a later approval brings the
+// shared master up and every subsequent command on the run attaches to it for
+// free. That depends on mux.go leaving a FAILED master retryable; it once used a
+// sync.Once, which is spent by the first attempt however it ended, and a single
+// missed approval then condemned that host to authenticate on every command for
+// the rest of the run. If this comment and mux.go ever disagree again, mux.go is
+// the one to fix.
 
 const (
 	// sshAgentRetryAttempts is the total number of tries (1 initial + retries)
@@ -64,12 +71,25 @@ var (
 // failed for <type> ... from agent", usually followed by the generic
 // "Permission denied (publickey)". The agent-refusal markers are what
 // distinguish it from a plain unauthorized key, which prints only the latter.
+//
+// The last two markers cover the other end of a slow approval, where the SERVER
+// gives up first. sshd's LoginGraceTime is 120 seconds by default, and an
+// operator who takes longer than that to answer a prompt — entirely possible when
+// several nodes are queued — gets the connection dropped mid-authentication:
+// "Timeout before authentication" on the node, and on our side "Connection closed
+// by <ip> port 22" with no agent marker at all. It is the same human failure with
+// a different reporter, and retrying is just as right. The cost of reading these
+// too broadly (a genuine mid-session network drop) is three bounded retries over
+// twenty seconds; the cost of reading them too narrowly is a twenty-minute
+// cluster build discarded for a prompt answered a moment late.
 func looksLikeAgentRefusal(output string) bool {
 	o := strings.ToLower(output)
 	for _, n := range []string{
 		"agent refused operation",
 		"sign_and_send_pubkey: signing failed",
 		"signing failed for",
+		"timeout before authentication",
+		"connection closed by",
 	} {
 		if strings.Contains(o, n) {
 			return true
@@ -110,16 +130,27 @@ func withAgentRetry(run func() (string, error)) (string, error) {
 	return out, err
 }
 
+// errAgentApproval marks a failure that exhausted the SSH agent approval retries.
+//
+// Callers that must tell "the operator did not approve the key" apart from
+// "something else went wrong with this connection" test for it with errors.Is
+// rather than re-reading the message. The warm-up pass in k8s.go is the one that
+// cares: an unapproved key is worth stopping the build for, while anything else
+// belongs to the stage that actually needed the connection, which reports it far
+// better than a pre-flight step can.
+var errAgentApproval = errors.New("ssh agent approval was not granted")
+
 // agentRefusalError wraps the last refusal in a message explaining the Secretive
 // approval flow and the per-key setting that removes the prompt entirely.
 func agentRefusalError(err error) error {
-	return fmt.Errorf("%w\n\n"+
+	return fmt.Errorf("%w: %w\n\n"+
 		"The SSH agent (Secretive) declined or timed out the signing request %d times. "+
 		"proxkey needs one key approval per new host: when the approval prompt appears "+
 		"(the Secretive icon in the macOS menu bar), approve it promptly. "+
 		"To stop being prompted for this key, disable its per-use authentication "+
-		"(\"require authentication before use\") in Secretive.",
-		err, sshAgentRetryAttempts)
+		"(\"require authentication before use\") in Secretive, or lengthen how long an "+
+		"approval is remembered.",
+		errAgentApproval, err, sshAgentRetryAttempts)
 }
 
 // activeProgress is the progress sink of the long-running operation currently in

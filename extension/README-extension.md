@@ -155,3 +155,18 @@ call), then `registerContentScripts` once granted.
   appears after a keyify you performed in this popup session. (Per-row aliases
   would need an N-call `status` fan-out.)
 - Icons are generated placeholders (`node scripts/make-icons.js`), not final art.
+
+## Addressing (network modes)
+
+Both create forms carry an **Addressing** selector (DHCP / static / Nebula /
+Tailscale), mirroring the CLI's `--net` flag. Modes with no configuration are
+listed but disabled, with the `proxkey net <mode> setup` command to run — the
+extension never attempts interactive setup, because there is nobody on the other
+end of a native-messaging pipe to answer a prompt.
+
+The host validates the mode against a fixed allowlist and re-checks that its
+configuration exists, so the disabled option is a convenience rather than the
+boundary.
+
+See [docs/extension.md](../docs/extension.md#addressing---net-in-the-popup) for
+the full behaviour and the manual test checklist.

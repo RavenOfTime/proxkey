@@ -67,6 +67,11 @@
           <input id="vm-disk" type="number" min="1" max="8192" step="1" value="10">
         </div>
       </div>
+      <div class="field">
+        <label for="vm-net">Addressing</label>
+        <select id="vm-net"></select>
+        <p id="vm-net-hint" class="field-hint" hidden></p>
+      </div>
       <p class="create-hint">Boots with your Secretive key already injected — no separate keyify needed.</p>
       <div class="create-actions">
         <button id="vm-create" class="btn">Create VM</button>
@@ -124,6 +129,11 @@
           <label for="k8s-disk">Disk GB</label>
           <input id="k8s-disk" type="number" min="1" max="8192" step="1" value="10">
         </div>
+      </div>
+      <div class="field">
+        <label for="k8s-net">Addressing</label>
+        <select id="k8s-net"></select>
+        <p id="k8s-net-hint" class="field-hint" hidden></p>
       </div>
       <div class="field">
         <label for="k8s-addons">Addons</label>

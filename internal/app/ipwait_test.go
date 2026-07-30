@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -47,7 +48,7 @@ func TestWaitForQemuIPReturnsAgentIPImmediately(t *testing.T) {
 
 	var progressCalls int
 	start := time.Now()
-	ip, err := waitForQemuIP(client, config.Endpoint{Name: "home"}, res, 6*time.Minute, func(string) { progressCalls++ })
+	ip, err := waitForQemuIP(context.Background(), client, config.Endpoint{Name: "home"}, res, 6*time.Minute, func(string) { progressCalls++ })
 	if err != nil {
 		t.Fatalf("waitForQemuIP: %v", err)
 	}

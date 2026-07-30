@@ -43,10 +43,36 @@ func TestLooksLikeAgentRefusal(t *testing.T) {
 			want: true,
 		},
 		{
+			// The other end of a slow approval: sshd's LoginGraceTime (120s by
+			// default) runs out mid-authentication and the SERVER hangs up. Our side
+			// sees no agent marker at all, just a closed connection — it is the same
+			// human failure with a different reporter, and just as worth retrying.
+			name: "server closed the connection during authentication",
+			in:   "Connection closed by 10.0.0.86 port 22",
+			want: true,
+		},
+		{
+			name: "sshd reported the login grace timeout",
+			in:   "Timeout before authentication for 10.0.0.86 port 51234",
+			want: true,
+		},
+		{
+			name: "connection closed is matched case-insensitively",
+			in:   "connection closed by remote host",
+			want: true,
+		},
+		{
 			// The failure that must NOT be retried: the key is simply not in the
 			// guest's authorized_keys. No agent-refusal marker, so fail fast.
 			name: "plain permission denied is not an agent refusal",
 			in:   "ubuntu@10.0.0.5: Permission denied (publickey).",
+			want: false,
+		},
+		{
+			// Adjacent wording that must stay outside the net: a refused connection
+			// is a host that is not listening, not an approval anyone can grant.
+			name: "connection refused is not an agent refusal",
+			in:   "ssh: connect to host 10.0.0.5 port 22: Connection refused",
 			want: false,
 		},
 		{
@@ -253,5 +279,33 @@ func TestNudgeWordingIsActionable(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("nudge wording missing %q: %s", want, msg)
 		}
+	}
+}
+
+// An exhausted approval must be identifiable without re-reading the message, so
+// callers that treat "the operator never approved" differently from "this host is
+// unreachable" — the k8s warm-up pass — can tell them apart reliably.
+func TestExhaustedRefusalIsIdentifiable(t *testing.T) {
+	withRetryTestSeams(t)
+	_, err := withAgentRetry(func() (string, error) {
+		return "agent refused operation", errors.New("exit status 255")
+	})
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if !errors.Is(err, errAgentApproval) {
+		t.Errorf("an exhausted approval must match errAgentApproval, got %v", err)
+	}
+}
+
+// An error that never involved the agent must NOT match the approval sentinel,
+// or the warm-up pass would fail builds for unreachable hosts.
+func TestNonRefusalIsNotAnApprovalFailure(t *testing.T) {
+	withRetryTestSeams(t)
+	_, err := withAgentRetry(func() (string, error) {
+		return "Host key verification failed.", errors.New("exit status 255")
+	})
+	if errors.Is(err, errAgentApproval) {
+		t.Errorf("a host-key failure must not look like an unapproved key, got %v", err)
 	}
 }

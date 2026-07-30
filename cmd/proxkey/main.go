@@ -39,6 +39,7 @@ Usage:
   proxkey list [--endpoint X]          List VMs/containers
   proxkey spawn --name N [flags]       Create a cloud-init Ubuntu VM, key it
   proxkey k8s <subcommand> [flags]     Provision/manage microk8s clusters
+  proxkey net <subcommand>             Stable addressing: static/nebula/tailscale
   proxkey keyify <name|vmid> [flags]   Authorize your key on a guest
   proxkey watch [flags]                Auto-keyify newly created guests
   proxkey revoke <name|vmid> [flags]   Remove key + ssh config block
@@ -60,6 +61,9 @@ spawn flags:
   --storage S    Image storage (default: an images-capable storage)
   --template T   Template vmid, or "auto" to find/bootstrap (default auto)
   --user U       cloud-init user for the Host block (default ubuntu)
+  --net M        Stable addressing: dhcp (default) | static | nebula | tailscale
+                 ('proxkey net <mode> setup' configures a mode)
+  --ip A/P       With --net static: use this address instead of allocating one
   --endpoint X   Endpoint name (optional when unambiguous)
 
 keyify flags:
@@ -133,6 +137,8 @@ func main() {
 		err = cmdSpawn(args[1:])
 	case "k8s":
 		err = cmdK8s(args[1:])
+	case "net":
+		err = cmdNet(args[1:])
 	case "keyify":
 		err = cmdKeyify(args[1:])
 	case "watch":
@@ -429,16 +435,30 @@ func cmdSpawn(args []string) error {
 	storage := fs.String("storage", "", "image storage (default: an images-capable storage)")
 	template := fs.String("template", "auto", "template vmid, or \"auto\" to find/bootstrap")
 	user := fs.String("user", "ubuntu", "cloud-init user for the Host block")
+	netMode := fs.String("net", "", "stable addressing: dhcp | static | nebula | tailscale")
+	ipOverride := fs.String("ip", "", "with --net static: use this address (e.g. 10.0.0.60/24)")
 	endpoint := fs.String("endpoint", "", "endpoint name")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*name) == "" {
-		return fmt.Errorf("usage: proxkey spawn --name <name> [--node X] [--os V] [--cores N] [--mem MB] [--disk GB] [--storage S] [--template T] [--user U] [--endpoint X]")
+		return fmt.Errorf("usage: proxkey spawn --name <name> [--node X] [--os V] [--cores N] [--mem MB] [--disk GB] [--storage S] [--template T] [--user U] [--net M] [--ip A/P] [--endpoint X]")
+	}
+	// --ip implies static addressing: it is meaningless without the section that
+	// says which LAN and gateway the address belongs to.
+	if strings.TrimSpace(*ipOverride) != "" && strings.TrimSpace(*netMode) == "" {
+		*netMode = string(app.NetStatic)
+	}
+	mode, err := app.ParseNetMode(*netMode)
+	if err != nil {
+		return err
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
+		return err
+	}
+	if cfg, err = ensureNetConfigured(cfg, mode); err != nil {
 		return err
 	}
 	ep, err := resolveSpawnEndpoint(cfg, *endpoint)
@@ -457,7 +477,7 @@ func cmdSpawn(args []string) error {
 	fmt.Printf("Creating %s on node %s (Ubuntu %s, %d cores, %d MB, %d GB)...\n",
 		*name, chosenNode, *osVer, *cores, *mem, *disk)
 
-	res, err := app.Spawn(cfg, ep, app.SpawnOptions{
+	res, err := app.SpawnWithNet(cfg, ep, app.SpawnOptions{
 		Name:      *name,
 		Node:      chosenNode,
 		OSVersion: *osVer,
@@ -467,7 +487,7 @@ func cmdSpawn(args []string) error {
 		Storage:   *storage,
 		Template:  *template,
 		CIUser:    *user,
-	})
+	}, mode, *ipOverride)
 	if err != nil {
 		return err
 	}
@@ -477,6 +497,11 @@ func cmdSpawn(args []string) error {
 	if res.Host != "" {
 		fmt.Printf("spawned %s (vmid %d) on %s\n", res.Name, res.VMID, res.Node)
 		fmt.Printf("  ssh %s   # or: ssh %s@%s\n", res.Alias, res.User, res.Host)
+		if res.OverlayIP != "" {
+			fmt.Printf("  overlay address: %s (stable; the DHCP lease above may change)\n", res.OverlayIP)
+		} else if mode == app.NetStatic {
+			fmt.Printf("  address %s was assigned at creation and will not change\n", res.Host)
+		}
 		fmt.Printf("  (the guest agent finishes installing about a minute after first boot)\n")
 	} else {
 		fmt.Printf("spawned %s (vmid %d) on %s; IP not yet known\n", res.Name, res.VMID, res.Node)
